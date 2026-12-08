@@ -23,6 +23,19 @@ export type BeginManualDeploymentRunResult =
   | { type: "deployment_revision_conflict"; actualRevision: number }
   | { type: "not_runnable" };
 
+export interface BeginScheduledDeploymentRun {
+  workspaceId: string;
+  deploymentId: string;
+  expectedDeploymentRevision: number;
+  run: DeploymentRun;
+}
+
+export type BeginScheduledDeploymentRunResult =
+  | { type: "began"; record: StoredDeploymentRun }
+  | { type: "not_found" }
+  | { type: "deployment_revision_conflict"; actualRevision: number }
+  | { type: "not_runnable" };
+
 export interface FinalizeDeploymentRun extends DeploymentRunLocation {
   expectedRevision: number;
   next: DeploymentRun;
@@ -52,13 +65,21 @@ export interface ListDeploymentRunRecords {
 }
 
 /**
- * Owns Deployment Run records and the atomic admission of a manual Run
- * against an exact active Deployment revision.
+ * Owns Deployment Run records and the atomic admission of manual and
+ * scheduled Runs against an exact active Deployment revision.
  */
 export interface DeploymentRunStore {
   beginManual(
     input: BeginManualDeploymentRun,
   ): Promise<BeginManualDeploymentRunResult>;
+  /**
+   * Atomic admission of a scheduled Deployment Run against an exact active
+   * Deployment revision. Only active (not paused, not archived) deployments
+   * may begin scheduled runs.
+   */
+  beginScheduled(
+    input: BeginScheduledDeploymentRun,
+  ): Promise<BeginScheduledDeploymentRunResult>;
   finalize(input: FinalizeDeploymentRun): Promise<FinalizeDeploymentRunResult>;
   find(input: DeploymentRunLocation): Promise<StoredDeploymentRun | null>;
   list(input: ListDeploymentRunRecords): Promise<StoredDeploymentRun[]>;

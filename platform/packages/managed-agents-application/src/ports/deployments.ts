@@ -156,6 +156,14 @@ export interface DeploymentsApplicationPort {
   archiveDeployment(command: DeploymentCommand): Promise<ChangeDeploymentStateResult>;
   pauseDeployment(command: DeploymentCommand): Promise<ChangeDeploymentStateResult>;
   runDeployment(command: DeploymentCommand): Promise<RunDeploymentResult>;
+  /**
+   * Start a deployment run on behalf of a schedule tick. The run carries
+   * `triggerContext.kind: "schedule"` so it is distinguishable from a
+   * manual run in the UI and in the run list.
+   *
+   * See plan cma-wave-1, 3.4.
+   */
+  runScheduledDeployment(command: DeploymentCommand): Promise<RunDeploymentResult>;
   unpauseDeployment(command: DeploymentCommand): Promise<ChangeDeploymentStateResult>;
   /**
    * Restore from the archive. The deployment comes back paused, even when it

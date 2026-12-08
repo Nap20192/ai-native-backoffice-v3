@@ -146,3 +146,129 @@ describe("SqlDeploymentRunStore", () => {
     })).resolves.toEqual([{ run: finalized, revision: 2 }]);
   });
 });
+
+describe("SqlDeploymentRunStore — beginScheduled", () => {
+  let client: SqlClient;
+
+  beforeEach(async () => {
+    client = await createBetterSqlite3SqlClient(":memory:");
+    await client.exec(SCHEMA_SQL);
+    await client.prepare(
+      `INSERT INTO managed_deployments
+        (workspace_id, id, document, sealed_resource_secrets, revision,
+         agent_id, status, created_at, updated_at, archived_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      "workspace_01",
+      "depl_sched",
+      "{}",
+      "[]",
+      1,
+      "agent_01",
+      "active",
+      Date.parse("2026-08-26T14:00:00.000Z"),
+      Date.parse("2026-08-26T14:00:00.000Z"),
+      null,
+    ).run();
+  });
+
+  it("atomically admits a scheduled Run at the exact active Deployment revision", async () => {
+    const store = new SqlDeploymentRunStore(client);
+    const scheduledRun: DeploymentRun = {
+      id: "drun_sched_01",
+      agent: { id: "agent_01", version: 1 },
+      createdAt: "2026-08-26T15:00:00.000Z",
+      deploymentId: "depl_sched",
+      error: null,
+      sessionId: null,
+      triggerContext: { kind: "schedule", scheduledAt: "2026-08-26T15:00:00.000Z" },
+    };
+
+    await expect(store.beginScheduled({
+      workspaceId: "workspace_01",
+      deploymentId: "depl_sched",
+      expectedDeploymentRevision: 1,
+      run: scheduledRun,
+    })).resolves.toEqual({
+      type: "began",
+      record: { run: scheduledRun, revision: 1 },
+    });
+  });
+
+  it("rejects a scheduled Run with wrong trigger context", async () => {
+    const store = new SqlDeploymentRunStore(client);
+    const wrongRun: DeploymentRun = {
+      id: "drun_wrong",
+      agent: { id: "agent_01", version: 1 },
+      createdAt: "2026-08-26T15:00:00.000Z",
+      deploymentId: "depl_sched",
+      error: null,
+      sessionId: null,
+      triggerContext: { kind: "manual" }, // wrong!
+    };
+
+    await expect(store.beginScheduled({
+      workspaceId: "workspace_01",
+      deploymentId: "depl_sched",
+      expectedDeploymentRevision: 1,
+      run: wrongRun,
+    })).rejects.toThrow("inconsistent");
+  });
+
+  it("refuses a scheduled Run against a paused deployment", async () => {
+    const store = new SqlDeploymentRunStore(client);
+    const scheduledRun: DeploymentRun = {
+      id: "drun_paused",
+      agent: { id: "agent_01", version: 1 },
+      createdAt: "2026-08-26T15:00:00.000Z",
+      deploymentId: "depl_sched",
+      error: null,
+      sessionId: null,
+      triggerContext: { kind: "schedule", scheduledAt: "2026-08-26T15:00:00.000Z" },
+    };
+
+    await client.prepare(
+      `UPDATE managed_deployments SET status = ?
+        WHERE workspace_id = ? AND id = ?`,
+    ).bind("paused", "workspace_01", "depl_sched").run();
+
+    await expect(store.beginScheduled({
+      workspaceId: "workspace_01",
+      deploymentId: "depl_sched",
+      expectedDeploymentRevision: 1,
+      run: scheduledRun,
+    })).resolves.toEqual({ type: "not_runnable" });
+  });
+
+  it("records trigger_type as 'schedule' in the database", async () => {
+    const store = new SqlDeploymentRunStore(client);
+    const scheduledRun: DeploymentRun = {
+      id: "drun_type",
+      agent: { id: "agent_01", version: 1 },
+      createdAt: "2026-08-26T15:00:00.000Z",
+      deploymentId: "depl_sched",
+      error: null,
+      sessionId: null,
+      triggerContext: { kind: "schedule", scheduledAt: "2026-08-26T15:00:00.000Z" },
+    };
+
+    await store.beginScheduled({
+      workspaceId: "workspace_01",
+      deploymentId: "depl_sched",
+      expectedDeploymentRevision: 1,
+      run: scheduledRun,
+    });
+
+    // Verify via list with triggerType filter
+    const results = await store.list({
+      workspaceId: "workspace_01",
+      limit: 10,
+      triggerType: "schedule",
+    });
+    expect(results).toHaveLength(1);
+    expect(results[0].run.triggerContext).toEqual({
+      kind: "schedule",
+      scheduledAt: "2026-08-26T15:00:00.000Z",
+    });
+  });
+});

@@ -890,6 +890,106 @@ export class DeploymentsApplicationService
     return { type: "started", run: finalized.record.run };
   }
 
+
+  /**
+   * Start a deployment run triggered by a schedule tick (plan cma-wave-1, 3.4).
+   * Differs from `runDeployment` only in the trigger context: the run carries
+   * `kind: "schedule"` so it is distinguishable in the UI and in list queries.
+   */
+  async runScheduledDeployment(
+    command: DeploymentCommand,
+  ): Promise<RunDeploymentResult> {
+    const current = await this.dependencies.store.find({
+      workspaceId: this.dependencies.workspaceId,
+      deploymentId: command.deploymentId,
+    });
+    if (current === null) return { type: "not_found" };
+    if (
+      current.deployment.archivedAt !== null ||
+      current.deployment.status !== "active"
+    ) {
+      return {
+        type: "conflict",
+        message: `Deployment ${command.deploymentId} is not active`,
+      };
+    }
+    const now = this.dependencies.clock.now();
+    const scheduledAt = now.toISOString();
+    const pendingRun: DeploymentRun = {
+      id: this.dependencies.ids.nextDeploymentRunId(),
+      agent: { ...current.deployment.agent },
+      createdAt: scheduledAt,
+      deploymentId: current.deployment.id,
+      error: null,
+      sessionId: null,
+      triggerContext: { kind: "schedule", scheduledAt },
+    };
+    const began = await this.dependencies.runs.beginScheduled({
+      workspaceId: this.dependencies.workspaceId,
+      deploymentId: current.deployment.id,
+      expectedDeploymentRevision: current.revision,
+      run: pendingRun,
+    });
+    if (began.type === "not_found") return { type: "not_found" };
+    if (began.type === "not_runnable") {
+      return {
+        type: "conflict",
+        message: `Deployment ${command.deploymentId} is not active`,
+      };
+    }
+    if (began.type === "deployment_revision_conflict") {
+      return {
+        type: "conflict",
+        message: `Deployment changed concurrently at revision ${began.actualRevision}`,
+      };
+    }
+
+    const readinessError = await this.readinessError(current);
+    let next: DeploymentRun;
+    if (readinessError !== null) {
+      next = {
+        ...began.record.run,
+        error: {
+          type: readinessError,
+          message: `Deployment ${command.deploymentId} could not create a session: ${readinessError}`,
+        },
+      };
+    } else {
+      const launched = await this.dependencies.sessions.launch({
+        workspaceId: this.dependencies.workspaceId,
+        deployment: current.deployment,
+        resourceSecrets: current.resourceSecrets,
+        run: began.record.run,
+      });
+      next =
+        launched.type === "launched"
+          ? { ...began.record.run, sessionId: launched.sessionId }
+          : {
+              ...began.record.run,
+              error: { type: launched.errorType, message: launched.message },
+            };
+    }
+    const finalized = await this.dependencies.runs.finalize({
+      workspaceId: this.dependencies.workspaceId,
+      deploymentRunId: began.record.run.id,
+      expectedRevision: began.record.revision,
+      next,
+    });
+    if (finalized.type === "not_found") {
+      return {
+        type: "conflict",
+        message: `Deployment run ${began.record.run.id} disappeared before finalization`,
+      };
+    }
+    if (finalized.type === "revision_conflict") {
+      return {
+        type: "conflict",
+        message: `Deployment run changed concurrently at revision ${finalized.actualRevision}`,
+      };
+    }
+    return { type: "started", run: finalized.record.run };
+  }
+
   async listDeployments(
     query: ListDeploymentsQuery,
   ): Promise<ListDeploymentsResult> {
@@ -935,4 +1035,52 @@ export class DeploymentsApplicationService
       },
     };
   }
+
+
+  /**
+   * Scan all active deployments with a schedule and fire runs for the ones
+   * that are due.  This is the entry point for the cron job registered in
+   * node-scheduler-jobs.ts (plan cma-wave-1, 3.4, slice 4).
+   *
+   * Returns the IDs of runs that were started.
+   */
+  async tickScheduledDeployments(): Promise<string[]> {
+    const deployments = await this.dependencies.store.list({
+      workspaceId: this.dependencies.workspaceId,
+      limit: 200,
+      includeArchived: false,
+      status: "active",
+    });
+    if (deployments.length === 0) return [];
+
+    const fired: string[] = [];
+    const now = this.dependencies.clock.now().toISOString();
+
+    for (const stored of deployments) {
+      const schedule = stored.deployment.schedule;
+      if (schedule === null) continue;
+
+      // Skip deployments whose last run is still within the current cron tick
+      // window (one minute) to avoid duplicate runs across instances.
+      if (schedule.lastRunAt) {
+        const lastMs = Date.parse(schedule.lastRunAt);
+        const nowMs = Date.parse(now);
+        if (!Number.isNaN(lastMs) && !Number.isNaN(nowMs) &&
+            nowMs - lastMs < 60_000) {
+          continue;
+        }
+      }
+
+      const result = await this.runScheduledDeployment({
+        deploymentId: stored.deployment.id,
+        expectedRevision: stored.revision,
+      });
+      if (result.type === "started") {
+        fired.push(result.run.id);
+      }
+    }
+
+    return fired;
+  }
+
 }

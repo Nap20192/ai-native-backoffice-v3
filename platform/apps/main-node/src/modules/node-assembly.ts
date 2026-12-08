@@ -5,6 +5,9 @@ import type { Logger } from "@open-managed-agents/observability";
 import type { NodeComponents } from "../components.js";
 import { setDbBoundaryLogger } from "@open-managed-agents/sql-client";
 import { Disposables } from "../lifecycle.js";
+import {
+  managedAgentsPortTokens,
+} from "@open-managed-agents/app/managed-agents";
 import { installDbUnhandledRejectionNet } from "../lib/db-unhandled-rejection.js";
 import { buildNodeScheduler } from "../lib/node-scheduler-jobs.js";
 import { createNodeRuntime } from "./node-runtime.js";
@@ -67,6 +70,7 @@ async function buildNodeControlPlane(
     config, logger, metrics, backendDescription,
     agentsService, environmentsService, sessionsService, evalsService, kv,
     memoryService, managedSessionExecutionWorker, sharedSessionOutputs,
+    managedPlatform,
   } = runtime;
   setDbBoundaryLogger((record) => {
     const level = record.outcome === "error" ? "error" : record.retryCount > 0 ? "warn" : "info";
@@ -75,8 +79,20 @@ async function buildNodeControlPlane(
 
   const app = await mountNodeHttp(runtime, disposables);
 
-  // Cron — eval-tick, memory retention and, with shared blob storage, the
-  // Session-output candidate sweep.
+  // Cron — eval-tick, memory retention, deployment scheduling, and, with
+  // shared blob storage, the Session-output candidate sweep.
+  //
+  // tickDeployments: scans active deployments with a cron schedule and fires
+  // runs for the ones that are due (plan cma-wave-1, 3.4, slice 4).
+  const managedDeploymentsApp = managedPlatform?.existing("default") ??
+    managedPlatform?.app({ workspaceId: "default" });
+  const tickDeployments = managedDeploymentsApp !== undefined
+    ? () =>
+      managedDeploymentsApp
+        .port(managedAgentsPortTokens.deployments)
+        .tickScheduledDeployments()
+    : null;
+
   const scheduler = buildNodeScheduler({
     evalServices: {
       agents: agentsService,
@@ -88,6 +104,7 @@ async function buildNodeControlPlane(
     memory: memoryService,
     sessionOutputGarbageCollection: sharedSessionOutputs
       ? () => sharedSessionOutputs.collectGarbage() : null,
+    tickDeployments,
     cron: config.cron,
   });
   disposables.add("scheduler", () => scheduler.stop());

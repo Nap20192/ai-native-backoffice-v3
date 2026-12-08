@@ -32,11 +32,20 @@ export interface NodeSchedulerDeps {
   /** Cron expressions; the control plane resolves them from configuration
    *  so an operator can quiet noisy crons without a code change. */
   cron?: Partial<NodeSchedulerCron>;
+  /** Deployment schedule tick: scans active deployments with a cron
+   *  schedule and fires runs for the ones that are due. Null when
+   *  the deployment service is not wired.
+   *
+   *  See plan cma-wave-1, 3.4.
+   */
+  tickDeployments?: (() => Promise<string[]>) | null;
 }
 
 export interface NodeSchedulerCron {
   evalTick: string;
   memoryRetention: string;
+  /** Deployment schedule tick, runs every minute by default. */
+  deploymentTick: string;
 }
 
 export function buildNodeScheduler(deps: NodeSchedulerDeps) {
@@ -77,6 +86,26 @@ export function buildNodeScheduler(deps: NodeSchedulerDeps) {
     }),
   });
 
+  // Deployment schedule tick: scans deployments with cron schedules and
+  // fires runs for the ones that are due (plan cma-wave-1, 3.4).
+  if (deps.tickDeployments) {
+    const tick = deps.tickDeployments;
+    scheduler.register({
+      name: "deployment-tick",
+      cron: cron("deploymentTick", "* * * * *"),
+      handler: async () => {
+        try {
+          const fired = await tick();
+          if (fired.length > 0) {
+            log.info({ count: fired.length, op: "scheduler.deployment_tick", runIds: fired }, "deployment schedule tick");
+          }
+        } catch (err) {
+          log.warn({ err, op: "scheduler.deployment_tick.failed" }, "deployment-tick failed");
+        }
+      },
+    });
+  }
+
   if (deps.sessionOutputGarbageCollection) {
     const sweep = deps.sessionOutputGarbageCollection;
     scheduler.register({
@@ -99,4 +128,3 @@ export type {
   EvalRunService,
   KvStore,
 };
-

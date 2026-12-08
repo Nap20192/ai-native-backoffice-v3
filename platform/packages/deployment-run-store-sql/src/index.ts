@@ -3,6 +3,8 @@ import type { DeploymentRun } from "@open-managed-agents/domain/deployments";
 import type {
   BeginManualDeploymentRun,
   BeginManualDeploymentRunResult,
+  BeginScheduledDeploymentRun,
+  BeginScheduledDeploymentRunResult,
   DeploymentRunLocation,
   DeploymentRunStore,
   FinalizeDeploymentRun,
@@ -74,6 +76,67 @@ export class SqlDeploymentRunStore implements DeploymentRunStore {
       1,
       0,
       "manual",
+      timestamp(input.run.createdAt),
+      input.workspaceId,
+      input.deploymentId,
+      input.expectedDeploymentRevision,
+    ).run();
+    if (result.meta.changes === 0) {
+      const deployment = await this.client.prepare(
+        `SELECT revision, status, archived_at
+           FROM managed_deployments
+          WHERE workspace_id = ? AND id = ?`,
+      ).bind(input.workspaceId, input.deploymentId)
+        .first<DeploymentGuardRow>();
+      if (deployment === null) return { type: "not_found" };
+      if (Number(deployment.revision) !== input.expectedDeploymentRevision) {
+        return {
+          type: "deployment_revision_conflict",
+          actualRevision: Number(deployment.revision),
+        };
+      }
+      return { type: "not_runnable" };
+    }
+    if (result.meta.changes !== 1) {
+      throw new Error(
+        `Deployment Run begin affected ${result.meta.changes} rows`,
+      );
+    }
+    const record = await this.find({
+      workspaceId: input.workspaceId,
+      deploymentRunId: input.run.id,
+    });
+    if (record === null) throw new Error("Deployment Run vanished after begin");
+    return { type: "began", record };
+  }
+
+  async beginScheduled(
+    input: BeginScheduledDeploymentRun,
+  ): Promise<BeginScheduledDeploymentRunResult> {
+    if (
+      input.run.deploymentId !== input.deploymentId
+      || input.run.triggerContext.kind !== "schedule"
+      || input.run.sessionId !== null
+      || input.run.error !== null
+    ) {
+      throw new Error("Scheduled Deployment Run begin input is inconsistent");
+    }
+    const result = await this.client.prepare(
+      `INSERT INTO managed_deployment_runs
+        (workspace_id, id, deployment_id, document, revision,
+         has_error, trigger_type, created_at)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?
+         FROM managed_deployments
+        WHERE workspace_id = ? AND id = ? AND revision = ?
+          AND status = 'active' AND archived_at IS NULL`,
+    ).bind(
+      input.workspaceId,
+      input.run.id,
+      input.deploymentId,
+      JSON.stringify(input.run),
+      1,
+      0,
+      "schedule",
       timestamp(input.run.createdAt),
       input.workspaceId,
       input.deploymentId,
